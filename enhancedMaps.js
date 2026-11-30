@@ -1,10 +1,10 @@
+const bannerUrl = new URL("baniere.jpeg", document.currentScript.src).href;
+
 const release = {
-  version: "2.6.0",
-  date: "29 juin 2026",
+  version: "2.6.2",
+  date: "30 novembre 2026",
   changes: [
-    "Rétablissement de l'extension qui était HS depuis une mise à jour chez Strava.",
-    "Suppression des fonds de carte Thunderforest (compte suspendu)",
-    "Ajout de nouveaux fonds de carte IGN (IGN Scan 50 (1950), IGN Randonnée hivernale) et OpenTopoMap",
+    "Correction de bug lors de changement de carte (on ne voyait plus la trace)",
   ],
 };
 
@@ -48,6 +48,12 @@ class EnhancedMaps {
         id: "opentopomap",
         name: "OpenTopoMap",
         tileUrl: "https://tile.opentopomap.org/{z}/{x}/{y}.png",
+      },
+      {
+        id: "scan25-tour",
+        name: "Scan 25 touristique",
+        tileUrl:
+          "https://data.geopf.fr/private/wmts?apikey=ign_scan_ws&layer=GEOGRAPHICALGRIDSYSTEMS.MAPS.SCAN25TOUR&style=normal&tilematrixset=PM&Service=WMTS&Request=GetTile&Version=1.0.0&Format=image%2Fjpeg&TileMatrix={z}&TileCol={x}&TileRow={y}",
       },
       {
         id: "ign-scan50",
@@ -118,6 +124,8 @@ class EnhancedMaps {
     );
 
     _defineProperty(this, "originalLayers", []);
+
+    _defineProperty(this, "hiddenBaseCanvases", []);
   }
 
   findReact(dom) {
@@ -202,11 +210,95 @@ class EnhancedMaps {
   }
 
   resetLayers() {
+    // The heatmap is rendered on Strava's MRE canvas (separate from this MapLibre
+    // overlay). We only remove vector base-map layers present at init time.
+    // The "background" layer is intentionally preserved so tiles are inserted below it
+    // (before "background") and the overlay stays transparent above them.
+    const VECTOR_TYPES = new Set([
+      "fill",
+      "line",
+      "symbol",
+      "circle",
+      "fill-extrusion",
+      "sky",
+    ]);
+    const originalLayerIds = new Set(this.originalLayers.map((l) => l.id));
+
     this.mapInstance
       .getStyle()
-      .layers.filter((l) => l.source == "composite")
+      .layers.filter(
+        (l) => originalLayerIds.has(l.id) && VECTOR_TYPES.has(l.type),
+      )
       .map((l) => l.id)
-      .forEach((l) => this.mapInstance.removeLayer(l));
+      .filter((id) => this.mapInstance.getLayer(id))
+      .forEach((id) => this.mapInstance.removeLayer(id));
+  }
+
+  // Returns the outermost ThirdPartyPluginLayer container div.
+  // Using partial class match to be robust against CSS module hash changes.
+  getPluginContainer() {
+    return document.querySelector(
+      '[class*="ThirdPartyPluginLayer_thirdPartyPluginLayerContainer"]',
+    );
+  }
+
+  hideStravaBaseCanvases() {
+    this.restoreStravaBaseCanvases();
+
+    const mapRoot = document.querySelector(".mapboxgl-map");
+    if (!mapRoot) return;
+
+    const pluginContainer = this.getPluginContainer();
+    const pluginCanvases = new Set(
+      pluginContainer
+        ? Array.from(pluginContainer.querySelectorAll("canvas"))
+        : [],
+    );
+    const nonPluginCanvases = Array.from(
+      mapRoot.querySelectorAll("canvas"),
+    ).filter((canvas) => !pluginCanvases.has(canvas));
+
+    // Keep the topmost non-plugin canvas visible (route/heatmap overlays).
+    // Hide only lower canvases, which correspond to the Strava base map.
+    if (nonPluginCanvases.length <= 1) return;
+
+    nonPluginCanvases.slice(0, -1).forEach((canvas) => {
+      this.hiddenBaseCanvases.push({
+        canvas,
+        opacity: canvas.style.opacity,
+        visibility: canvas.style.visibility,
+      });
+      canvas.style.opacity = "0";
+      canvas.style.visibility = "hidden";
+    });
+  }
+
+  restoreStravaBaseCanvases() {
+    this.hiddenBaseCanvases.forEach(({ canvas, opacity, visibility }) => {
+      canvas.style.opacity = opacity;
+      canvas.style.visibility = visibility;
+    });
+    this.hiddenBaseCanvases = [];
+  }
+
+  applyBlendMode() {
+    // mix-blend-mode must be on the OUTER container so it blends within the
+    // same stacking context as the MRE canvas (sibling below).
+    // Applying it on the inner canvas confines blending inside the MapLibre
+    // stacking context and never reaches the MRE canvas.
+    const container = this.getPluginContainer();
+    if (container) {
+      container.style.mixBlendMode = "multiply";
+    }
+    this.hideStravaBaseCanvases();
+  }
+
+  removeBlendMode() {
+    const container = this.getPluginContainer();
+    if (container) {
+      container.style.mixBlendMode = "";
+    }
+    this.restoreStravaBaseCanvases();
   }
 
   setFirstMap(id) {
@@ -214,6 +306,7 @@ class EnhancedMaps {
     localStorage.currentStravaFirstMap = id;
     this.resetLayers();
     this.layerFromLeaflet(id, "primary");
+    this.applyBlendMode();
   }
 
   setSecondMap(id) {
@@ -221,6 +314,7 @@ class EnhancedMaps {
     localStorage.currentStravaSecondMap = id;
     this.resetLayers();
     this.layerFromLeaflet(id, "secondary");
+    this.applyBlendMode();
     this.onOpacityChange();
   }
 
@@ -423,6 +517,7 @@ class EnhancedMaps {
     ["primary", "secondary"].forEach((id) => {
       if (this.mapInstance.getLayer(id)) this.mapInstance.removeLayer(id);
     });
+    this.removeBlendMode();
     localStorage.setItem("useExtension", false);
     this.useExtension = false;
     this.drawUI();
@@ -446,10 +541,14 @@ class EnhancedMaps {
           ${release.changes.map((change) => `<li>${change}</li>`).join("")}
         </ul>
         <br />
-        Vous avez été nombreux à me signaler que l'extension ne fonctionnait plus depuis une mise à jour de Strava. 
-        <br />Étant le seul mainteneur et le faisant à titre bénévole, il ne m'est pas toujours facile de dégager du temps pour maintenir l'extension. Mais j'ai enfin pu corriger le problème et vous proposer une nouvelle version.
-        Si vous souhaitez soutenir les développements de l'extension qui est gratuite, vous pouvez faire un don sur <strong><a href="https://paypal.me/xavierdeneux" target="_blank">https://paypal.me/xavierdeneux</a></strong>
-        <br /><br />
+        Je profite de cette mise à jour pour vous présenter un site que j'ai récemment créé pour immortaliser vos aventures qu'elles soient à vélo, en course à pied ou toute autre activité de plein air. Le site s'appelle <a href="https://finishare.fr?referer=stravaenhancedmaps" target="_blank">FiniShare</a>.<br />
+        Avec le code promo <pre style="display:inline; font-weight:bold">STRAVA10</pre> vous bénéficiez de 10% de réduction sur votre première commande.<br />
+<br />Voici quelques exemples de réalisation:<br />
+<div style="text-align: center;">
+  <a href="https://finishare.fr?referer=stravaenhancedmaps" target="_blank">
+    <img src="${bannerUrl}" width="600" alt="Exemple de réalisation" style="max-width: 100%; height: auto;" />
+  </a>
+</div>
         Pour tout soucis ou toute idée, n'hésitez pas à me contacter à l'adresse x.deneux at gmail.com<br /><br />
         Merci et bonnes sorties!
         <br /><br />
@@ -510,7 +609,7 @@ const waitIsReady = () => {
     if (!isReady) {
       if (document.querySelector(".mapboxgl-map")?.children.length >= 1) {
         isReady = true;
-        var enhancedMap = new EnhancedMaps();
+        window.enhancedMap = new EnhancedMaps();
         enhancedMap.init();
       } else {
         waitIsReady();
